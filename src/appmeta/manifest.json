@@ -1,0 +1,8 @@
+{
+  "format_version": 1,
+  "id": "io.github.intello21.light_cycles",
+  "name": "Light Cycles",
+  "version": "1.0.0",
+  "api_version": "27.14.0",
+  "heap_size_kib": 512
+}

@@ -1,0 +1,25 @@
+sourcecode:
+  type: git
+  location:
+    origin: https://github.com/intello21/light-cycles.git
+    commit_sha: "0000000000000000000000000000000000000000"  # TODO: replace with actual commit SHA
+
+category: games
+
+short_description: "Light-cycle duel: steer your neon bike and outlast the AI on a 72x16 arena"
+
+description: "@README.md"
+
+controls:
+  start: "Pause / resume the game"
+  encoder: "Turn the wheel to steer your bike left or right"
+  ok: "Restart a new round after game over"
+  back: "Quit the app"
+
+changelog: |
+  Initial release: single-player light-cycle game against AI, configurable speed and bike colors.
+
+screenshots:
+  - screenshots/1.png
+  - screenshots/2.png
+  - screenshots/3.png

@@ -1,0 +1,27 @@
+{
+  "format_version": 1,
+  "version": 1,
+  "fields": {
+    "speed": {
+      "type": "integer",
+      "label": "Speed",
+      "description": "Bike speed for both players, 1 (slow) to 10 (fast)",
+      "default": 5,
+      "min": 1,
+      "max": 10,
+      "step": 1
+    },
+    "player_color": {
+      "type": "color",
+      "label": "Your bike color",
+      "description": "Color of your light cycle",
+      "default": "#00E5FFFF"
+    },
+    "ai_color": {
+      "type": "color",
+      "label": "AI bike color",
+      "description": "Color of the AI light cycle",
+      "default": "#FF40FFFF"
+    }
+  }
+}
