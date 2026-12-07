@@ -15,5 +15,5 @@ Scores accumulate across rounds and are shown on the game-over and pause screens
 
 ## Settings
 
-- **Speed:** adjust how fast both bikes move (1 = slow, 10 = fast)
+- **Speed:** adjust how fast both bikes move (1 = slow at ~330 ms per move, 10 = fast at ~150 ms per move)
 - **Bike colors:** customize the color of your bike and the AI bike from the app settings screen

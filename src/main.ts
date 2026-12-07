@@ -1,28 +1,25 @@
 import { device } from "@shared/device";
 import {
-  generateXpm2,
   type RectangleElement,
   type TextElement,
   type XpmBitmapElement,
 } from "@busy-app/busy-lib";
 import manifest from "./appmeta/manifest.json";
 
-/** The name the app draws under; the device clears elements by this id. */
 const APP = manifest.id;
-
-/** Front display geometry: the whole 72x16 screen is the arena, the edges are walls. */
 const WIDTH = 72;
 const HEIGHT = 16;
-
 const DRAW_PRIORITY = 50;
 
-/** Bike colors, overridable from the settings screen. */
 const DEFAULT_PLAYER_COLOR = "#00E5FF";
 const DEFAULT_AI_COLOR = "#FF40FF";
 const LED_PLAYER = "#00E5FFFF";
 const LED_PAUSE = "#FFAA00FF";
 const LED_OVER = "#FF2020FF";
 const LED_COUNTDOWN = "#FFAA00FF";
+
+/** Floor: a frame can never cost less than ~150 ms on this hardware. */
+const MIN_FRAME_MS = 150;
 
 interface Config {
   speed: number;
@@ -31,7 +28,7 @@ interface Config {
 }
 
 const DEFAULTS: Config = {
-  speed: 5,
+  speed: 8,
   playerColor: DEFAULT_PLAYER_COLOR,
   aiColor: DEFAULT_AI_COLOR,
 };
@@ -44,7 +41,6 @@ function xpmColor(value: unknown, fallback: string): string {
   return m ? `#${m[1]}` : fallback;
 }
 
-/** Text elements need #RRGGBBAA; XPM palette colors take #RRGGBB. */
 function withAlpha(hex: string): string {
   return /^#[0-9A-Fa-f]{6}$/.test(hex) ? `${hex}FF` : hex;
 }
@@ -64,6 +60,16 @@ async function loadConfig(): Promise<void> {
   }
 }
 
+/** Target ms per game tick: speed 1 → 330 ms, speed 10 → 150 ms. */
+function targetMs(): number {
+  const t = 330 - (config.speed - 1) * 20;
+  return t < MIN_FRAME_MS ? MIN_FRAME_MS : t;
+}
+
+/* ================================================================
+ * Game state
+ * ================================================================ */
+
 type Direction = 0 | 1 | 2 | 3;
 const DIRS: { x: number; y: number }[] = [
   { x: 1, y: 0 },
@@ -80,27 +86,83 @@ interface Bike {
   alive: boolean;
 }
 
-/** Arena occupancy: 0 = empty, 1 = player trail, 2 = AI trail. */
 const grid = new Uint8Array(WIDTH * HEIGHT);
-
 let player: Bike;
 let ai: Bike;
-let tickTimer: ReturnType<typeof setInterval> | undefined;
 let gameOver = false;
 let paused = false;
 let winner: 0 | 1 | 2 = 0;
 let playerScore = 0;
 let aiScore = 0;
-
-/** Countdown state: 3, 2, 1, 0 ("GO"), -1 = not in countdown. */
 let countdown = -1;
-let countdownTimer: ReturnType<typeof setTimeout> | undefined;
-
-/** Crash animation state: frames remaining (0 = not animating). */
 let crashFrames = 0;
 let crashX = 0;
 let crashY = 0;
-let crashTimer: ReturnType<typeof setTimeout> | undefined;
+let stopped = false;
+
+/* ================================================================
+ * XPM cache — custom XPM2 builder, only dirty rows rebuilt.
+ * ================================================================ */
+
+const XPM_HEADER_LINES = 8;
+const xpmLines: string[] = new Array(XPM_HEADER_LINES + HEIGHT).fill("");
+const rowBuf: string[] = new Array(WIDTH);
+const dirtyRows: boolean[] = new Array(HEIGHT).fill(true);
+
+function buildXpmHeader(): void {
+  xpmLines[0] = "! XPM2";
+  xpmLines[1] = "72 16 6 1";
+  xpmLines[2] = ". c none";
+  xpmLines[3] = "p c " + config.playerColor;
+  xpmLines[4] = "P c " + config.playerColor;
+  xpmLines[5] = "a c " + config.aiColor;
+  xpmLines[6] = "A c " + config.aiColor;
+  xpmLines[7] = "X c #FFFFFF";
+}
+
+function rebuildRow(y: number, flash: boolean): void {
+  const base = y * WIDTH;
+  for (let x = 0; x < WIDTH; x++) {
+    if (flash && Math.abs(x - crashX) + Math.abs(y - crashY) <= 2) {
+      rowBuf[x] = "X";
+      continue;
+    }
+    const c = grid[base + x];
+    if (c === 1) {
+      rowBuf[x] = (x === player.x && y === player.y) ? "P" : "p";
+    } else if (c === 2) {
+      rowBuf[x] = (x === ai.x && y === ai.y) ? "A" : "a";
+    } else {
+      rowBuf[x] = ".";
+    }
+  }
+  xpmLines[XPM_HEADER_LINES + y] = rowBuf.join("");
+}
+
+function markAllRowsDirty(): void {
+  for (let i = 0; i < HEIGHT; i++) dirtyRows[i] = true;
+}
+
+function markCrashRowsDirty(): void {
+  const lo = crashY - 2 < 0 ? 0 : crashY - 2;
+  const hi = crashY + 2 >= HEIGHT ? HEIGHT - 1 : crashY + 2;
+  for (let y = lo; y <= hi; y++) dirtyRows[y] = true;
+}
+
+function buildArenaXpm(): string {
+  const flash = crashFrames > 0 && (crashFrames & 1) === 0;
+  for (let y = 0; y < HEIGHT; y++) {
+    if (dirtyRows[y]) {
+      rebuildRow(y, flash);
+      dirtyRows[y] = false;
+    }
+  }
+  return xpmLines.join("\n");
+}
+
+/* ================================================================
+ * Arena / step logic (pure state, no rendering)
+ * ================================================================ */
 
 function cellIndex(x: number, y: number): number {
   return y * WIDTH + x;
@@ -113,7 +175,6 @@ function occupied(x: number, y: number): boolean {
 
 function resetArena(): void {
   grid.fill(0);
-  /* Offset bikes vertically so they never start on the same row. */
   player = { x: 8, y: 4, dir: 0, pendingDir: 0, alive: true };
   ai = { x: WIDTH - 9, y: HEIGHT - 5, dir: 2, pendingDir: 2, alive: true };
   grid[cellIndex(player.x, player.y)] = 1;
@@ -122,12 +183,8 @@ function resetArena(): void {
   paused = false;
   winner = 0;
   crashFrames = 0;
-  clearCrashTimer();
-}
-
-/** Milliseconds per move for both bikes. */
-function tickMs(): number {
-  return 220 - config.speed * 20;
+  buildXpmHeader();
+  markAllRowsDirty();
 }
 
 function turn(bike: Bike, dir: Direction): void {
@@ -151,12 +208,16 @@ function aiThink(): void {
   }
 }
 
+/** Advance one game tick.  Pure state update, no rendering. */
 function step(): void {
   if (gameOver) return;
 
   player.dir = player.pendingDir;
   aiThink();
   ai.dir = ai.pendingDir;
+
+  const oldPy = player.y;
+  const oldAy = ai.y;
 
   const px = player.x + DIRS[player.dir].x;
   const py = player.y + DIRS[player.dir].y;
@@ -165,8 +226,6 @@ function step(): void {
 
   const playerHits = px < 0 || px >= WIDTH || py < 0 || py >= HEIGHT || grid[cellIndex(px, py)] !== 0;
   const aiHits = ax < 0 || ax >= WIDTH || ay < 0 || ay >= HEIGHT || grid[cellIndex(ax, ay)] !== 0;
-
-  /* Head-on collision: both bikes moving to the same cell is a draw. */
   const headOn = !playerHits && !aiHits && px === ax && py === ay;
 
   if (playerHits || aiHits || headOn) {
@@ -179,21 +238,11 @@ function step(): void {
       winner = 1;
       playerScore += 1;
     }
-    /* Record crash location for the flash animation. */
-    if (playerHits) {
-      crashX = px;
-      crashY = py;
-    } else {
-      crashX = ax;
-      crashY = ay;
-    }
-    /* Clamp crash coords inside the visible arena. */
-    crashX = Math.max(0, Math.min(WIDTH - 1, crashX));
-    crashY = Math.max(0, Math.min(HEIGHT - 1, crashY));
-
+    if (playerHits) { crashX = px; crashY = py; }
+    else { crashX = ax; crashY = ay; }
+    crashX = crashX < 0 ? 0 : crashX >= WIDTH ? WIDTH - 1 : crashX;
+    crashY = crashY < 0 ? 0 : crashY >= HEIGHT ? HEIGHT - 1 : crashY;
     gameOver = true;
-    stopTimer();
-    startCrashAnimation();
     return;
   }
 
@@ -203,158 +252,54 @@ function step(): void {
   ai.y = ay;
   grid[cellIndex(px, py)] = 1;
   grid[cellIndex(ax, ay)] = 2;
-  requestDraw();
+
+  dirtyRows[oldPy] = true;
+  dirtyRows[py] = true;
+  dirtyRows[oldAy] = true;
+  dirtyRows[ay] = true;
 }
 
-/** Flash the crash point 3 times (~120ms per frame) then show the game-over overlay. */
-function startCrashAnimation(): void {
-  crashFrames = 6; /* 6 half-frames = 3 on/off flashes */
-  requestDraw();
-  tickCrash();
+/* ================================================================
+ * Single render path — only one DisplayDraw in flight at a time.
+ * All scheduling (game ticks, countdown, crash) awaits this before
+ * planning the next iteration.
+ * ================================================================ */
+
+let rendering = false;
+let renderQueued = false;
+let drawnIds: string[] = [];
+
+function report(err: unknown): void {
+  console.error(`${APP}: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-function tickCrash(): void {
-  if (crashFrames <= 0) {
-    requestDraw();
+/** Build elements from current state and send to the device.
+ *  If a render is already in flight, queue one for after it finishes. */
+async function commitRender(): Promise<void> {
+  if (rendering) {
+    renderQueued = true;
     return;
   }
-  crashTimer = setTimeout(() => {
-    crashFrames -= 1;
-    requestDraw();
-    tickCrash();
-  }, 100);
-}
-
-function clearCrashTimer(): void {
-  if (crashTimer !== undefined) {
-    clearTimeout(crashTimer);
-    crashTimer = undefined;
-  }
-}
-
-function startTimer(): void {
-  stopTimer();
-  tickTimer = setInterval(step, tickMs());
-}
-
-function stopTimer(): void {
-  if (tickTimer !== undefined) {
-    clearInterval(tickTimer);
-    tickTimer = undefined;
-  }
-}
-
-function clearCountdownTimer(): void {
-  if (countdownTimer !== undefined) {
-    clearTimeout(countdownTimer);
-    countdownTimer = undefined;
-  }
-}
-
-function setPaused(value: boolean): void {
-  if (gameOver || paused === value) return;
-  /* Disallow pause during countdown. */
-  if (countdown >= 0) return;
-  paused = value;
-  if (paused) stopTimer();
-  else startTimer();
-  requestDraw();
-}
-
-/** Start a countdown sequence: 3 → 2 → 1 → GO → play. */
-function startCountdown(): void {
-  countdown = 3;
-  requestDraw();
-  tickCountdown();
-}
-
-function tickCountdown(): void {
-  countdownTimer = setTimeout(() => {
-    countdown -= 1;
-    requestDraw();
-    if (countdown < 0) {
-      /* Countdown finished: start the game. */
-      startTimer();
-    } else {
-      tickCountdown();
-    }
-  }, countdown === 0 ? 350 : 400);
-}
-
-/** Whole arena as one XPM2 bitmap. During crash animation, flash the crash cell. */
-function arenaXpm(): string {
-  const rows: string[] = [];
-  const flashOn = crashFrames > 0 && crashFrames % 2 === 0;
-  for (let y = 0; y < HEIGHT; y++) {
-    let row = "";
-    for (let x = 0; x < WIDTH; x++) {
-      /* Flash: draw a bright cross around the crash point. */
-      if (flashOn && Math.abs(x - crashX) + Math.abs(y - crashY) <= 2) {
-        row += "X";
-        continue;
-      }
-      const c = grid[cellIndex(x, y)];
-      if (c === 1) row += x === player.x && y === player.y ? "P" : "p";
-      else if (c === 2) row += x === ai.x && y === ai.y ? "A" : "a";
-      else row += ".";
-    }
-    rows.push(row);
-  }
-  return generateXpm2({
-    palette: {
-      ".": "none",
-      p: config.playerColor,
-      P: config.playerColor,
-      a: config.aiColor,
-      A: config.aiColor,
-      X: "#FFFFFF",
-    },
-    grid: rows,
-  });
-}
-
-/** One canvas draw in flight at a time; rapid ticks coalesce into the latest state, at most one redraw per FRAME_MS. */
-let drawing = false;
-let dirty = false;
-let lastDrawAt = 0;
-const FRAME_MS = 40;
-
-function requestDraw(): void {
-  dirty = true;
-  void flush();
-}
-
-async function flush(): Promise<void> {
-  if (drawing) return;
-  drawing = true;
+  rendering = true;
   try {
-    for (;;) {
-      const wait = FRAME_MS - (Date.now() - lastDrawAt);
-      if (wait > 0) {
-        await new Promise((resolve) => setTimeout(resolve, wait));
-      }
-      if (!dirty) return;
-      dirty = false;
-      lastDrawAt = Date.now();
-      await draw();
+    await doRender();
+    while (renderQueued) {
+      renderQueued = false;
+      await doRender();
     }
   } catch (err) {
     report(err);
   } finally {
-    drawing = false;
-    if (dirty) void flush();
+    rendering = false;
   }
 }
 
-/** Element ids sent in the previous frame; the firmware merges by id, so ids absent from the new frame must be cleared explicitly. */
-let drawnIds: string[] = [];
-
-async function draw(): Promise<void> {
+async function doRender(): Promise<void> {
   const elements: (XpmBitmapElement | RectangleElement | TextElement)[] = [
     {
       id: "arena",
       type: "xpmbitmap",
-      data: arenaXpm(),
+      data: buildArenaXpm(),
       x: 0,
       y: 0,
       display: "front",
@@ -362,108 +307,50 @@ async function draw(): Promise<void> {
   ];
 
   if (gameOver && crashFrames <= 0) {
-    /* Game-over overlay: two lines, y = vertical centre.
-     * banner (small 7px) y=4 → rows 1-7.  hint (tiny 5px) y=12 → rows 10-14. */
     const result = winner === 1 ? "YOU WIN!" : winner === 2 ? "AI WINS!" : "DRAW!";
     const msg = `${result}  ${playerScore}-${aiScore}`;
     elements.push({
-      id: "veil",
-      type: "rectangle",
-      x: 0,
-      y: 0,
-      width: WIDTH,
-      height: HEIGHT,
-      fill: "solid",
-      fill_colors: ["#000000FF"],
-      border_width: 0,
-      display: "front",
+      id: "veil", type: "rectangle", x: 0, y: 0,
+      width: WIDTH, height: HEIGHT, fill: "solid",
+      fill_colors: ["#000000FF"], border_width: 0, display: "front",
     });
     elements.push({
-      id: "banner",
-      type: "text",
-      text: msg,
-      font: "small",
+      id: "banner", type: "text", text: msg, font: "small",
       color: withAlpha(winner === 1 ? config.playerColor : winner === 2 ? config.aiColor : "#FFFFFF"),
-      x: WIDTH / 2,
-      y: 4,
-      align: "center",
-      display: "front",
+      x: WIDTH / 2, y: 4, align: "center", display: "front",
     });
     elements.push({
-      id: "hint",
-      type: "text",
-      text: "OK:retry Back:quit",
-      font: "tiny",
-      color: "#FFFFFFFF",
-      x: WIDTH / 2,
-      y: 12,
-      align: "center",
-      display: "front",
+      id: "hint", type: "text", text: "OK:retry Back:quit", font: "tiny",
+      color: "#FFFFFFFF", x: WIDTH / 2, y: 12, align: "center", display: "front",
     });
   } else if (countdown >= 0) {
-    /* Countdown overlay: semi-transparent so the bikes are visible underneath. */
     elements.push({
-      id: "veil",
-      type: "rectangle",
-      x: 0,
-      y: 0,
-      width: WIDTH,
-      height: HEIGHT,
-      fill: "solid",
-      fill_colors: ["#000000C0"],
-      border_width: 0,
-      display: "front",
+      id: "veil", type: "rectangle", x: 0, y: 0,
+      width: WIDTH, height: HEIGHT, fill: "solid",
+      fill_colors: ["#000000C0"], border_width: 0, display: "front",
     });
-    const cdText = countdown > 0 ? String(countdown) : "GO";
     elements.push({
-      id: "countdown",
-      type: "text",
-      text: cdText,
-      font: "small",
+      id: "countdown", type: "text",
+      text: countdown > 0 ? String(countdown) : "GO", font: "small",
       color: countdown > 0 ? "#FFFFFFFF" : withAlpha(config.playerColor),
-      x: WIDTH / 2,
-      y: 8,
-      align: "center",
-      display: "front",
+      x: WIDTH / 2, y: 8, align: "center", display: "front",
     });
-    /* Score removed from countdown: already visible on the preceding game-over screen. */
   } else if (paused) {
     elements.push({
-      id: "veil",
-      type: "rectangle",
-      x: 0,
-      y: 0,
-      width: WIDTH,
-      height: HEIGHT,
-      fill: "solid",
-      fill_colors: ["#000000E0"],
-      border_width: 0,
-      display: "front",
+      id: "veil", type: "rectangle", x: 0, y: 0,
+      width: WIDTH, height: HEIGHT, fill: "solid",
+      fill_colors: ["#000000E0"], border_width: 0, display: "front",
     });
     elements.push({
-      id: "pause",
-      type: "text",
-      text: "PAUSED",
-      font: "small",
-      color: "#FFFFFFFF",
-      x: WIDTH / 2,
-      y: 4,  /* centre → rows 1-7 */
-      align: "center",
-      display: "front",
+      id: "pause", type: "text", text: "PAUSED", font: "small",
+      color: "#FFFFFFFF", x: WIDTH / 2, y: 4, align: "center", display: "front",
     });
     elements.push({
-      id: "score",
-      type: "text",
-      text: `${playerScore}-${aiScore}`,
-      font: "tiny",
-      color: "#FFFFFF80",
-      x: WIDTH / 2,
-      y: 12, /* centre → rows 10-14 */
-      align: "center",
-      display: "front",
+      id: "score", type: "text", text: `${playerScore}-${aiScore}`,
+      font: "tiny", color: "#FFFFFF80",
+      x: WIDTH / 2, y: 12, align: "center", display: "front",
     });
   }
-  /* During normal gameplay: NO score overlay. The arena is fully clean. */
 
   const currentIds = elements.map((e) => e.id);
   const stale = drawnIds.filter((id) => !currentIds.includes(id));
@@ -485,18 +372,101 @@ async function draw(): Promise<void> {
   });
 }
 
-function report(err: unknown): void {
-  console.error(`${APP}: ${err instanceof Error ? err.message : String(err)}`);
+/* ================================================================
+ * Scheduling — a single timer drives everything. Each async chain
+ * (game, countdown, crash) awaits its own render, then schedules
+ * the next iteration with a compensated delay.
+ * ================================================================ */
+
+let nextTimer: ReturnType<typeof setTimeout> | undefined;
+
+function cancelNext(): void {
+  if (nextTimer !== undefined) {
+    clearTimeout(nextTimer);
+    nextTimer = undefined;
+  }
 }
 
-/** Start a new round: reset, countdown, then play. */
+/* ---- Game loop ---- */
+
+async function gameTick(): Promise<void> {
+  if (stopped || paused || gameOver) return;
+  const t0 = Date.now();
+  step();
+  await commitRender();
+  if (stopped) return;
+  if (gameOver) {
+    crashFrames = 6;
+    markCrashRowsDirty();
+    void crashTick();
+    return;
+  }
+  if (paused) {
+    /* Pause pressed while render was in flight — the queued render
+       already drew the overlay, just stop looping. */
+    return;
+  }
+  const elapsed = Date.now() - t0;
+  const delay = targetMs() - elapsed;
+  nextTimer = setTimeout(() => void gameTick(), delay > 0 ? delay : 0);
+}
+
+/* ---- Countdown ---- */
+
+async function countdownTick(): Promise<void> {
+  if (stopped) return;
+  const wait = countdown === 0 ? 350 : 400;
+  const t0 = Date.now();
+  await commitRender();
+  if (stopped) return;
+  if (countdown <= 0) {
+    countdown = -1;
+    const elapsed = Date.now() - t0;
+    const delay = wait - elapsed;
+    nextTimer = setTimeout(() => void gameTick(), delay > 0 ? delay : 0);
+    return;
+  }
+  countdown -= 1;
+  const elapsed = Date.now() - t0;
+  const delay = wait - elapsed;
+  nextTimer = setTimeout(() => void countdownTick(), delay > 0 ? delay : 0);
+}
+
+function startCountdown(): void {
+  countdown = 3;
+  void countdownTick();
+}
+
+/* ---- Crash flash ---- */
+
+async function crashTick(): Promise<void> {
+  if (stopped) return;
+  if (crashFrames <= 0) {
+    await commitRender();
+    return;
+  }
+  const t0 = Date.now();
+  await commitRender();
+  if (stopped) return;
+  crashFrames -= 1;
+  markCrashRowsDirty();
+  const elapsed = Date.now() - t0;
+  const delay = 100 - elapsed;
+  nextTimer = setTimeout(() => void crashTick(), delay > 0 ? delay : 0);
+}
+
+/* ================================================================
+ * Entry point
+ * ================================================================ */
+
 function beginRound(): void {
+  cancelNext();
   resetArena();
   startCountdown();
 }
 
 function main(): void {
-  let stopped = false;
+  stopped = false;
 
   void loadConfig().then(() => {
     if (stopped) return;
@@ -513,7 +483,14 @@ function main(): void {
       return;
     }
     if (event.key === "start" && event.action === "short") {
-      setPaused(!paused);
+      if (gameOver || countdown >= 0) return;
+      paused = !paused;
+      cancelNext();
+      if (paused) {
+        void commitRender().catch(report);
+      } else {
+        void gameTick();
+      }
       return;
     }
     if (event.key === "ok" && event.action === "short") {
@@ -524,9 +501,7 @@ function main(): void {
     }
     if (event.key === "back" && event.action === "short") {
       stopped = true;
-      stopTimer();
-      clearCountdownTimer();
-      clearCrashTimer();
+      cancelNext();
       setTimeout(() => {
         unbind();
         void device.DisplayClear({ application_name: APP }).catch(report);

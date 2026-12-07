@@ -5,8 +5,8 @@
     "speed": {
       "type": "integer",
       "label": "Speed",
-      "description": "Bike speed for both players, 1 (slow) to 10 (fast)",
-      "default": 5,
+      "description": "Bike speed, 1 (slow, ~330 ms/move) to 10 (fast, ~150 ms/move)",
+      "default": 8,
       "min": 1,
       "max": 10,
       "step": 1
