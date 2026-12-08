@@ -18,6 +18,16 @@ const LED_PAUSE = "#FFAA00FF";
 const LED_OVER = "#FF2020FF";
 const LED_COUNTDOWN = "#FFAA00FF";
 
+/**
+ * Colour waiting to ride along with the next draw.
+ *
+ * `led_notification_color` fires a notification animation, so sending it on
+ * every frame would blink the LED on every move. It is only queued when the
+ * round state changes. The firmware ignores it on a draw without elements,
+ * which is why it travels with a real frame instead of being sent on its own.
+ */
+let pendingLed: string | null = null;
+
 /** Floor: a frame can never cost less than ~150 ms on this hardware. */
 const MIN_FRAME_MS = 150;
 
@@ -243,6 +253,7 @@ function step(): void {
     crashX = crashX < 0 ? 0 : crashX >= WIDTH ? WIDTH - 1 : crashX;
     crashY = crashY < 0 ? 0 : crashY >= HEIGHT ? HEIGHT - 1 : crashY;
     gameOver = true;
+    pendingLed = LED_OVER;
     return;
   }
 
@@ -359,17 +370,16 @@ async function doRender(): Promise<void> {
   }
   drawnIds = currentIds;
 
-  let ledColor = LED_PLAYER;
-  if (gameOver) ledColor = LED_OVER;
-  else if (paused) ledColor = LED_PAUSE;
-  else if (countdown >= 0) ledColor = LED_COUNTDOWN;
-
-  await device.DisplayDraw({
+  const payload: Parameters<typeof device.DisplayDraw>[0] = {
     application_name: APP,
     priority: DRAW_PRIORITY,
-    led_notification_color: ledColor,
     elements,
-  });
+  };
+  if (pendingLed !== null) {
+    payload.led_notification_color = pendingLed;
+    pendingLed = null;
+  }
+  await device.DisplayDraw(payload);
 }
 
 /* ================================================================
@@ -421,6 +431,7 @@ async function countdownTick(): Promise<void> {
   if (stopped) return;
   if (countdown <= 0) {
     countdown = -1;
+    pendingLed = LED_PLAYER;
     const elapsed = Date.now() - t0;
     const delay = wait - elapsed;
     nextTimer = setTimeout(() => void gameTick(), delay > 0 ? delay : 0);
@@ -434,6 +445,7 @@ async function countdownTick(): Promise<void> {
 
 function startCountdown(): void {
   countdown = 3;
+  pendingLed = LED_COUNTDOWN;
   void countdownTick();
 }
 
@@ -485,6 +497,7 @@ function main(): void {
     if (event.key === "start" && event.action === "short") {
       if (gameOver || countdown >= 0) return;
       paused = !paused;
+      pendingLed = paused ? LED_PAUSE : LED_PLAYER;
       cancelNext();
       if (paused) {
         void commitRender().catch(report);

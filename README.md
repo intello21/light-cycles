@@ -13,6 +13,16 @@ Each round starts with a **3-2-1 countdown**, giving you time to read the arena 
 
 Scores accumulate across rounds and are shown on the game-over and pause screens.
 
+## The status LED
+
+The status LED marks the four moments that change the state of a round, and stays off the rest of the
+time. It never blinks while the bikes are moving. Each moment fires a single notification, which the bar
+plays as about three quick pulses.
+
+- **Amber** when the 3-2-1 countdown starts, and again when you pause with Start
+- **Cyan** when the countdown ends and the race begins, and again when you resume from a pause
+- **Red** when a bike crashes and the round ends
+
 ## Settings
 
 - **Speed:** adjust how fast both bikes move (1 = slow at ~330 ms per move, 10 = fast at ~150 ms per move)
